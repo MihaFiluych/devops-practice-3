@@ -1,0 +1,8 @@
+.env
+.env.*.local
+!.env.example
+artifacts/*
+!artifacts/.gitkeep
+__pycache__/
+*.py[cod]
+.venv/
