@@ -1,0 +1,209 @@
+name: Full Stack Application Deployment Test
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  COMPOSE_PROJECT_NAME: devops-practice3
+
+jobs:
+  deploy-and-test:
+    # Required by the practice: the job must run on your own registered runner.
+    runs-on: self-hosted
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check Docker and prepare docker-compose command
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v docker >/dev/null || { echo "Docker CLI is not installed"; exit 1; }
+          docker info >/dev/null
+          # The assignment explicitly asks for `docker-compose`. If the host only
+          # has the modern Compose v2 plugin, provide a small compatibility wrapper.
+          if ! command -v docker-compose >/dev/null 2>&1; then
+            mkdir -p "$RUNNER_TEMP/compose-bin"
+            cat > "$RUNNER_TEMP/compose-bin/docker-compose" <<'WRAPPER'
+          #!/usr/bin/env bash
+          exec docker compose "$@"
+          WRAPPER
+            chmod +x "$RUNNER_TEMP/compose-bin/docker-compose"
+            export PATH="$RUNNER_TEMP/compose-bin:$PATH"
+            echo "$RUNNER_TEMP/compose-bin" >> "$GITHUB_PATH"
+          fi
+          docker-compose version
+
+      - name: Create .env from GitHub Secrets
+        shell: bash
+        env:
+          DB_HOST: ${{ secrets.DB_HOST }}
+          DB_PORT: ${{ secrets.DB_PORT }}
+          DB_NAME: ${{ secrets.DB_NAME }}
+          DB_USER: ${{ secrets.DB_USER }}
+          DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
+          APP_PORT: ${{ secrets.APP_PORT }}
+          APP_SECRET: ${{ secrets.APP_SECRET }}
+          API_KEY: ${{ secrets.API_KEY }}
+        run: |
+          set -euo pipefail
+          required=(DB_HOST DB_PORT DB_NAME DB_USER DB_PASSWORD APP_PORT APP_SECRET API_KEY)
+          for key in "${required[@]}"; do
+            if [[ -z "${!key:-}" ]]; then
+              echo "::error::Required repository secret $key is not configured"
+              exit 1
+            fi
+          done
+          # For this Compose network DB_HOST must be the service name `db`.
+          if [[ "$DB_HOST" != "db" ]]; then
+            echo "::error::Set repository secret DB_HOST to db (not localhost)."
+            exit 1
+          fi
+          umask 077
+          {
+            printf 'DB_HOST=%s\n' "$DB_HOST"
+            printf 'DB_PORT=%s\n' "$DB_PORT"
+            printf 'DB_NAME=%s\n' "$DB_NAME"
+            printf 'DB_USER=%s\n' "$DB_USER"
+            printf 'DB_PASSWORD=%s\n' "$DB_PASSWORD"
+            printf 'APP_PORT=%s\n' "$APP_PORT"
+            printf 'APP_SECRET=%s\n' "$APP_SECRET"
+            printf 'API_KEY=%s\n' "$API_KEY"
+          } > .env
+          chmod 600 .env
+          echo ".env created; secret values were not printed."
+
+      - name: Start Docker Compose project
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker-compose up -d --build
+          docker-compose ps
+
+      - name: Verify containers are running
+        shell: bash
+        run: |
+          set -euo pipefail
+          for service in db web; do
+            container_id="$(docker-compose ps -q "$service")"
+            if [[ -z "$container_id" ]]; then
+              echo "::error::Container for service $service was not created"
+              docker-compose ps
+              exit 1
+            fi
+            state="$(docker inspect --format '{{.State.Status}}' "$container_id")"
+            if [[ "$state" != "running" ]]; then
+              echo "::error::Service $service is not running (state: $state)"
+              docker-compose logs "$service"
+              exit 1
+            fi
+          done
+          docker-compose ps
+
+      - name: Test application, database, and rendered web page
+        id: integration-tests
+        shell: bash
+        env:
+          APP_PORT: ${{ secrets.APP_PORT }}
+          DB_USER: ${{ secrets.DB_USER }}
+          DB_NAME: ${{ secrets.DB_NAME }}
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          BASE_URL="http://127.0.0.1:${APP_PORT}"
+
+          echo "Waiting for the application health endpoint..."
+          ready=0
+          for attempt in $(seq 1 30); do
+            if curl --silent --show-error --fail "$BASE_URL/health" >/dev/null; then
+              ready=1
+              break
+            fi
+            sleep 2
+          done
+          if [[ "$ready" -ne 1 ]]; then
+            echo "::error::Application health check did not become ready"
+            exit 1
+          fi
+
+          HEALTH_JSON="$(curl --silent --show-error --fail "$BASE_URL/health")"
+          echo "Health endpoint responded successfully."
+
+          # Query PostgreSQL directly inside its container.
+          DB_COUNT="$(docker-compose exec -T db sh -lc 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tAc "SELECT COUNT(*) FROM items;"' | tr -d '[:space:]')"
+          # Query the application's API.
+          API_COUNT="$(curl --silent --show-error --fail "$BASE_URL/api/items/count" | python3 -c 'import json,sys; print(json.load(sys.stdin)["count"])')"
+          # Read the count rendered in the actual HTML page (not just the API).
+          WEB_COUNT="$(curl --silent --show-error --fail "$BASE_URL/" | python3 -c 'import re,sys; m=re.search(r"data-item-count=\"([0-9]+)\"", sys.stdin.read()); print(m.group(1) if m else "")')"
+
+          printf 'Database count: %s\nAPI count: %s\nRendered web-page count: %s\n' "$DB_COUNT" "$API_COUNT" "$WEB_COUNT"
+          if [[ -z "$WEB_COUNT" || "$DB_COUNT" != "$API_COUNT" || "$DB_COUNT" != "$WEB_COUNT" ]]; then
+            echo "::error::Database, API, and rendered page counts do not match"
+            exit 1
+          fi
+
+          cat > artifacts/test-report.md <<REPORT
+          # Deployment and integration test report
+
+          - Result: **PASSED**
+          - Commit: ${GITHUB_SHA}
+          - Date (UTC): $(date -u '+%Y-%m-%d %H:%M:%S')
+          - Health endpoint: **PASSED**
+          - PostgreSQL connection: **PASSED**
+          - Database rows: **${DB_COUNT}**
+          - API count: **${API_COUNT}**
+          - Count rendered in web interface: **${WEB_COUNT}**
+          - Data consistency (DB = API = web page): **PASSED**
+          REPORT
+          echo "Integration tests passed."
+
+      - name: Collect logs and Docker state; create sanitized .env artifact
+        if: always()
+        shell: bash
+        run: |
+          set +e
+          mkdir -p artifacts
+          if [[ -f .env ]]; then
+            # Only emit known variable names; never copy secret values into artifacts.
+            : > artifacts/.env
+            for key in DB_HOST DB_PORT DB_NAME DB_USER DB_PASSWORD APP_PORT APP_SECRET API_KEY; do
+              if grep -q "^${key}=" .env; then
+                printf '%s=REDACTED\n' "$key" >> artifacts/.env
+              fi
+            done
+          fi
+          docker-compose logs --no-color > artifacts/deployment-logs.txt 2>&1
+          docker images > artifacts/docker-images.txt 2>&1
+          docker ps -a > artifacts/docker-ps.txt 2>&1
+          if [[ ! -f artifacts/test-report.md ]]; then
+            cat > artifacts/test-report.md <<REPORT
+          # Deployment and integration test report
+
+          - Result: **FAILED or not reached**
+          - Commit: ${GITHUB_SHA}
+          - See deployment-logs.txt for diagnostics.
+          REPORT
+          fi
+
+      - name: Upload deployment artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: deployment-artifacts-${{ github.run_id }}
+          path: |
+            artifacts/.env
+            artifacts/deployment-logs.txt
+            artifacts/docker-images.txt
+            artifacts/docker-ps.txt
+            artifacts/test-report.md
+          # artifacts/.env contains only REDACTED values, never real secrets.
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 30
