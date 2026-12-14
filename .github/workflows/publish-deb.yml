@@ -66,7 +66,12 @@ jobs:
           mkdir -p dist
           DEB="dist/${PKG}_${VER}_amd64.deb"
 
+          # Use a fixed timestamp for reproducible Debian packages.
+          export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          echo "SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH}"
+
           dpkg-deb --build --root-owner-group "$ROOT" "$DEB"
+          sha256sum "$DEB"
           dpkg-deb -I "$DEB"
 
           echo "deb_path=$DEB" >> "$GITHUB_OUTPUT"
@@ -90,6 +95,68 @@ jobs:
             "http://${NEXUS_HOST}:8081/repository/syspulse/"
 
           echo "Package published to Nexus successfully."
+
+      - name: Rebuild Nexus APT metadata
+        env:
+          NEXUS_HOST: ${{ secrets.NEXUS_HOST }}
+          NEXUS_USER: ${{ secrets.NEXUS_USER }}
+          NEXUS_PASSWORD: ${{ secrets.NEXUS_PASSWORD }}
+        run: |
+          set -euo pipefail
+
+          TASK_ID="eddb9322-9c59-479d-aaba-a161200fa267"
+          NEXUS_URL="http://${NEXUS_HOST}:8081"
+          TASK_URL="${NEXUS_URL}/service/rest/v1/tasks/${TASK_ID}"
+          AUTH="${NEXUS_USER}:${NEXUS_PASSWORD}"
+
+          BEFORE_LAST_RUN="$(curl -fsS --user "$AUTH" "$TASK_URL" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("lastRun") or "")')"
+
+          echo "Starting APT metadata rebuild..."
+          curl -fsS -o /dev/null --user "$AUTH" -X POST "${TASK_URL}/run"
+
+          COMPLETED=0
+
+          for attempt in $(seq 1 60); do
+            TASK_JSON="$(curl -fsS --user "$AUTH" "$TASK_URL")"
+
+            read -r TASK_STATE TASK_RESULT TASK_LAST_RUN < <(
+              printf '%s' "$TASK_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("currentState",""), d.get("lastRunResult",""), d.get("lastRun") or "")'
+            )
+
+            echo "Task state: ${TASK_STATE}; result: ${TASK_RESULT}"
+
+            if [ "$TASK_LAST_RUN" != "$BEFORE_LAST_RUN" ] && [ "$TASK_STATE" = "WAITING" ] && [ "$TASK_RESULT" = "OK" ]; then
+              COMPLETED=1
+              break
+            fi
+
+            sleep 2
+          done
+
+          if [ "$COMPLETED" -ne 1 ]; then
+            echo "ERROR: APT metadata rebuild did not complete successfully."
+            exit 1
+          fi
+
+          DEB="${{ steps.pack.outputs.deb_path }}"
+          INDEX_URL="${NEXUS_URL}/repository/syspulse/dists/${APT_DIST}/${APT_COMPONENT}/binary-amd64/Packages"
+
+          EXPECTED_SIZE="$(stat -c%s "$DEB")"
+          EXPECTED_SHA256="$(sha256sum "$DEB" | awk '{print $1}')"
+
+          ENTRY="$(curl -fsS "$INDEX_URL" | awk 'BEGIN { RS="" } /Package: syspulse/ { print; exit }')"
+          INDEX_SIZE="$(printf '%s\n' "$ENTRY" | awk '/^Size:/ {print $2; exit}')"
+          INDEX_SHA256="$(printf '%s\n' "$ENTRY" | awk '/^SHA256:/ {print $2; exit}')"
+
+          echo "Package size: ${EXPECTED_SIZE}"
+          echo "Index size: ${INDEX_SIZE}"
+          echo "Package SHA256: ${EXPECTED_SHA256}"
+          echo "Index SHA256: ${INDEX_SHA256}"
+
+          test "$EXPECTED_SIZE" = "$INDEX_SIZE"
+          test "$EXPECTED_SHA256" = "$INDEX_SHA256"
+
+          echo "Nexus APT metadata matches the published package."
 
       - name: Verify installation in Ubuntu container
         run: |
