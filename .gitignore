@@ -6,3 +6,7 @@ artifacts/*
 __pycache__/
 *.py[cod]
 .venv/
+
+# Generated Go binaries and Debian packages
+/build/
+/dist/

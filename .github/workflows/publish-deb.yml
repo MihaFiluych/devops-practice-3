@@ -1,0 +1,126 @@
+name: Build & Publish syspulse .deb to Nexus (APT)
+
+on:
+  push:
+    branches: ["release"]
+  workflow_dispatch:
+
+env:
+  GO_VERSION: "1.21"
+  APT_DIST: "stable"
+  APT_COMPONENT: "main"
+
+jobs:
+  build-publish-verify:
+    runs-on: self-hosted
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+
+      - name: Build static Linux binary
+        run: |
+          mkdir -p dist
+          GOOS=linux GOARCH=amd64 CGO_ENABLED=0 \
+            go build -trimpath -o dist/syspulse .
+          file dist/syspulse
+          ./dist/syspulse --version
+
+      - name: Package as Debian .deb
+        id: pack
+        run: |
+          set -euo pipefail
+
+          PKG=syspulse
+          VER=$(sed -n 's/^const Version = "\([^"]*\)"/\1/p' main.go)
+
+          if [ -z "$VER" ]; then
+            echo "Cannot determine package version"
+            exit 1
+          fi
+
+          ROOT="build/${PKG}_${VER}"
+          rm -rf "$ROOT"
+          mkdir -p "$ROOT/DEBIAN" "$ROOT/usr/bin"
+
+          cp dist/syspulse "$ROOT/usr/bin/syspulse"
+          chmod 755 "$ROOT/usr/bin/syspulse"
+
+          cat > "$ROOT/DEBIAN/control" <<CONTROL
+          Package: ${PKG}
+          Version: ${VER}
+          Section: utils
+          Priority: optional
+          Architecture: amd64
+          Maintainer: DevOps Team <devops@example.com>
+          Description: Lightweight CLI tool for a system health snapshot
+           Reads /proc and reports uptime, load average and memory info.
+          Depends: libc6 (>= 2.17)
+          CONTROL
+
+          mkdir -p dist
+          DEB="dist/${PKG}_${VER}_amd64.deb"
+
+          dpkg-deb --build --root-owner-group "$ROOT" "$DEB"
+          dpkg-deb -I "$DEB"
+
+          echo "deb_path=$DEB" >> "$GITHUB_OUTPUT"
+
+      - name: Publish package to Nexus APT
+        env:
+          NEXUS_HOST: ${{ secrets.NEXUS_HOST }}
+          NEXUS_USER: ${{ secrets.NEXUS_USER }}
+          NEXUS_PASSWORD: ${{ secrets.NEXUS_PASSWORD }}
+        run: |
+          set -euo pipefail
+
+          DEB="${{ steps.pack.outputs.deb_path }}"
+
+          test -f "$DEB"
+
+          curl --fail --silent --show-error \
+            --user "${NEXUS_USER}:${NEXUS_PASSWORD}" \
+            -H "Content-Type: multipart/form-data" \
+            --data-binary "@${DEB}" \
+            "http://${NEXUS_HOST}:8081/repository/syspulse/"
+
+          echo "Package published to Nexus successfully."
+
+      - name: Verify installation in Ubuntu container
+        run: |
+          set -euo pipefail
+
+          docker run --rm \
+            -e APT_DIST="${APT_DIST}" \
+            -e APT_COMPONENT="${APT_COMPONENT}" \
+            ubuntu:22.04 bash -c '
+              set -euo pipefail
+
+              echo "deb [trusted=yes] http://host.docker.internal:8081/repository/syspulse/ ${APT_DIST} ${APT_COMPONENT}" \
+                > /etc/apt/sources.list.d/syspulse.list
+
+              apt-get update
+              apt-get install -y --no-install-recommends syspulse
+
+              echo "=== PACKAGE INFO ==="
+              dpkg -s syspulse | grep -E "^(Package|Version|Architecture)"
+
+              echo "=== VERSION CHECK ==="
+              syspulse --version
+
+              echo "=== APPLICATION CHECK ==="
+              syspulse | head -n 9
+            '
+
+      - name: Save Debian package as artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: syspulse-deb
+          path: dist/*.deb
+          retention-days: 7
